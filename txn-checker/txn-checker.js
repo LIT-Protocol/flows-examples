@@ -162,12 +162,60 @@ if (!triggersFailed) {
 }
 
 // ── 1d. OFAC sanctions screening ────────────────────────────────
-// Chainalysis Sanctions Oracle on Ethereum mainnet
-// isSanctioned(address) → bool
+// Legacy Chainalysis Sanctions Oracle on Ethereum mainnet (stopped updating March 2026).
+// Pass params.sanctionsApiUrl (e.g. "https://eaglevirtual.com") for live HTTPS
+// screening across 10 official government lists, or params.sanctionsOracleAddress
+// to override the on-chain isSanctioned(address) contract.
 
-var SANCTIONS_ORACLE = '0x40C57923924B5c5c5455c48D93317139ADDaC8fb';
+var SANCTIONS_ORACLE =
+  (params.sanctionsOracleAddress && String(params.sanctionsOracleAddress).trim()) ||
+  '0x40C57923924B5c5c5455c48D93317139ADDaC8fb';
+var SANCTIONS_API_URL =
+  params.sanctionsApiUrl ? String(params.sanctionsApiUrl).trim() : '';
+
+async function checkSanctionedViaApi(addr, rawBaseUrl) {
+  var parsed;
+  try {
+    parsed = new URL(rawBaseUrl);
+  } catch (_e) {
+    return { error: 'sanctionsApiUrl must be a valid https:// URL' };
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    return { error: 'sanctionsApiUrl must use an https:// origin without credentials' };
+  }
+  var basePath = parsed.pathname.replace(/\/+$/, '');
+  var endpoint = new URL(parsed.origin);
+  endpoint.pathname = basePath + '/v1/check/' + encodeURIComponent(addr);
+  endpoint.searchParams.set('only', 'sanctions');
+
+  var controller = new AbortController();
+  var timer = setTimeout(function () { controller.abort(); }, 5000);
+  try {
+    var resp = await fetch(endpoint.toString(), {
+      method: 'GET',
+      redirect: 'error',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return { error: 'Sanctions API HTTP ' + resp.status };
+    var data = await resp.json();
+    if (!data || !data.sanctions || data.sanctions.complete !== true) {
+      return { error: 'Sanctions API response was incomplete' };
+    }
+    if (data.sanctions.status === 'SANCTIONED') return { sanctioned: true };
+    if (data.sanctions.status === 'NONE' || data.sanctions.status === 'UNSANCTIONED') {
+      return { sanctioned: false };
+    }
+    return { error: 'Sanctions API returned an unrecognized status' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function checkSanctioned(addr) {
+  if (SANCTIONS_API_URL) {
+    return checkSanctionedViaApi(addr, SANCTIONS_API_URL);
+  }
   // ABI: isSanctioned(address) → bool
   // Selector: keccak256("isSanctioned(address)") = 0xdf592f7d...
   // We manually encode since ethers v5 utils are available
